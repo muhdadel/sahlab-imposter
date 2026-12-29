@@ -8,7 +8,7 @@ const PORT = Number(process.env.PORT) || 3000;
 require('./game.js');
 const { handle } = globalThis.Sahlab.createGame();
 
-const FILES = { '/': ['index.html', 'text/html'], '/game.js': ['game.js', 'text/javascript'] };
+const FILES = { '/': ['index.html', 'text/html'], '/game.js': ['game.js', 'text/javascript'], '/net.js': ['net.js', 'text/javascript'] };
 
 http.createServer((req, res) => {
   const url = req.url.split('?')[0];

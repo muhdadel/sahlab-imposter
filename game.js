@@ -130,6 +130,13 @@ function createGame(saved) {
     kick: (me, b) => {
       if (me.id === hostId() && b.target !== me.id) removePlayer(b.target);
     },
+    resetAll: me => { // كله يخرج ويدخل من جديد، والأدمن بس اللي يفضل
+      if (me.id !== hostId()) return 'الأدمن بس اللي يعمل ريسيت';
+      me.score = 0;
+      players = [me];
+      phase = 'lobby'; round = 0; word = ''; imposter = ''; notice = '';
+      inRound = []; order = []; votes = {}; result = null; deck = [];
+    },
     resetScores: me => {
       if (me.id === hostId() && (phase === 'lobby' || phase === 'result')) players.forEach(p => (p.score = 0));
     },

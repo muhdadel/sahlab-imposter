@@ -49,10 +49,13 @@ li .n{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}
 <body>
 <main id="app"></main>
 <div id="toast" class="bar" role="status" hidden></div>
-<script src="game.js"></script>
+<script src="game.js?v=3"></script>
+<script src="net.js?v=3"></script>
 <script>
 const app = document.getElementById('app'), toastEl = document.getElementById('toast');
-const store = { get: k => { try { return localStorage[k] || '' } catch { return '' } }, set: (k, v) => { try { localStorage[k] = v } catch {} } };
+const TEST = location.search === '?p2p'; // أوضة تجربة منفصلة عن اللعبة الحقيقية
+const PRE = TEST ? 'test_' : '';
+const store = { get: k => { try { return localStorage[PRE + k] || '' } catch { return '' } }, set: (k, v) => { try { localStorage[PRE + k] = v } catch {} } };
 const LINK = location.origin + location.pathname;
 let token = store.get('sahlab_token'), S = null, last = '', shown = false, seq = 0, applied = 0, timer;
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -63,100 +66,62 @@ function toast(t, stay) {
   if (t && !stay) timer = setTimeout(() => (toastEl.hidden = true), 2800);
 }
 
-// على GitHub Pages مفيش سيرفر: متصفح الأدمن بيدير اللعبة والباقي بيتصلوا بيه مباشرة (WebRTC)
-const P2P = location.hostname.endsWith('.github.io') || location.search === '?p2p';
-const ROOM = 'sahlab-7f3kq2-room';
-const NO_HOST = `${Sahlab.ADMIN} لسه مدخلش. استنوه يدخل وجربوا تاني.`;
-let game = null, peer = null, conn = null, connecting = null, msgId = 0;
-const waiting = new Map();
+// على GitHub Pages مفيش سيرفر: متصفح الأدمن بيدير اللعبة، والرسايل بتعدي متشفّرة عن طريق net.js
+const P2P = TEST || location.hostname.endsWith('.github.io');
+const ROOM = 'sahlab/7f3kq2x9' + (TEST ? '-test' : '');
+const TEXT = {
+  offline: 'مش عارفين نوصل للنت. اتأكد من الاتصال أو جرب شبكة تانية.',
+  'no-host': `${Sahlab.ADMIN} مش موجود دلوقتي. خليه يفتح صفحة اللعبة وجرب تاني.`,
+};
+let game = null, host = null, client = null, starting = null, replaced = false;
 const isAdminName = n => String(n || '').trim().toLowerCase() === Sahlab.ADMIN;
-const fail = (text, type) => Object.assign(new Error(text), { text, type });
-
-let lib;
-const loadPeer = () => lib ||= new Promise((ok, no) => {
-  const s = document.createElement('script');
-  s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
-  s.integrity = 'sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';
-  s.crossOrigin = 'anonymous';
-  s.onload = ok;
-  s.onerror = () => { lib = null; no(fail('مش عارفين نحمّل ملف الاتصال، جرب تاني')); };
-  document.head.append(s);
-});
-
-function openPeer(id) {
-  return new Promise((ok, no) => {
-    const p = id ? new Peer(id) : new Peer();
-    const t = setTimeout(() => { p.destroy(); no(fail('الاتصال اتأخر، جرب تاني')); }, 12000);
-    p.on('open', () => { clearTimeout(t); ok(p); });
-    p.on('error', e => { clearTimeout(t); if (!p.open) p.destroy(); no(fail('مش عارفين نتصل، جرب تاني', e.type)); });
-    p.on('disconnected', () => setTimeout(() => { if (!p.destroyed && p.disconnected) p.reconnect(); }, 1500));
-  });
-}
-
+const fail = text => Object.assign(new Error(text), { text });
 const saveGame = () => store.set('sahlab_game', JSON.stringify(game.dump()));
 
+// لو الأدمن فتح اللعبة في تابة تانية، الجديدة بس هي اللي تدير
+const tabs = P2P && window.BroadcastChannel ? new BroadcastChannel(ROOM) : null;
+if (tabs) tabs.onmessage = () => { if (game) { host.close(); host = game = null; replaced = true; } };
+
 async function becomeHost(resume) {
-  await loadPeer();
-  // بعد الريفرش الاسم القديم بيفضل محجوز شوية، فبنجرب كذا مرة
-  for (let i = 0; ; i++) {
-    try { peer = await openPeer(ROOM); break; } catch (e) {
-      if (e.type !== 'unavailable-id') throw e;
-      if (i >= (resume ? 15 : 2)) throw fail('الأدمن موجود في اللعبة من جهاز تاني');
-      await new Promise(r => setTimeout(r, 3000));
-    }
+  tabs?.postMessage('host');
+  await new Promise(r => setTimeout(r, 200));
+  const probe = SahlabNet.createClient(ROOM);
+  const taken = await probe.findHost(3000).finally(probe.close);
+  if (taken) {
+    store.set('sahlab_host', '');
+    throw fail('الأدمن موجود في اللعبة من جهاز تاني');
   }
   let saved = null;
   try { saved = resume && JSON.parse(store.get('sahlab_game')); } catch {}
-  game = Sahlab.createGame(saved);
-  peer.on('connection', c => c.on('data', m => {
-    if (!m || typeof m !== 'object') return;
-    let r;
+  const g = Sahlab.createGame(saved);
+  host = await SahlabNet.createHost(ROOM, m => {
     try {
       const b = Object(m.body);
-      r = m.action === 'join' && isAdminName(b.name) ? { error: 'الاسم ده بتاع الأدمن' } : game.handle(String(m.action), b);
-    } catch { r = { error: 'طلب غلط' }; }
-    if (m.action !== 'state') saveGame();
-    c.send({ n: m.n, r: JSON.stringify(r) });
-  }));
+      const r = m.action === 'join' && isAdminName(b.name) ? { error: 'الاسم ده بتاع الأدمن' } : g.handle(String(m.action), b);
+      if (m.action !== 'state' && game) saveGame();
+      return r;
+    } catch { return { error: 'طلب غلط' }; }
+  });
+  game = g;
   navigator.wakeLock?.request('screen').catch(() => {});
 }
 
-function connect() {
-  if (conn?.open) return Promise.resolve();
-  return connecting ||= (async () => {
-    await loadPeer();
-    if (!peer || peer.destroyed) peer = await openPeer();
-    await new Promise((ok, no) => {
-      const c = peer.connect(ROOM, { reliable: true });
-      const done = (f, v) => { clearTimeout(t); peer.off('error', onErr); f(v); };
-      const onErr = e => done(no, fail(e.type === 'peer-unavailable' ? NO_HOST : 'مش عارفين نتصل بالأدمن، جرب تاني'));
-      const t = setTimeout(() => { c.close(); done(no, fail('مش عارفين نوصل لجهاز الأدمن، جرب تاني')); }, 12000);
-      peer.on('error', onErr);
-      c.on('open', () => { conn = c; done(ok); });
-      c.on('data', m => { const w = waiting.get(m?.n); if (w) { waiting.delete(m.n); w(JSON.parse(m.r)); } });
-      c.on('close', () => { if (conn === c) conn = null; });
-    });
-  })().finally(() => (connecting = null));
-}
-
 async function p2pSend(action, body) {
+  if (replaced) throw fail('اللعبة مفتوحة في تابة تانية. اقفل التابة دي.');
   if (!game) {
     if (action === 'join' && isAdminName(body.name)) { await becomeHost(false); store.set('sahlab_host', '1'); }
-    else if (store.get('sahlab_host') && token) await (connecting ||= becomeHost(true).finally(() => (connecting = null)));
+    else if (store.get('sahlab_host') && token) await (starting ||= becomeHost(true).finally(() => (starting = null)));
   }
   if (game) {
     const r = JSON.parse(JSON.stringify(game.handle(action, body)));
     if (action !== 'state') saveGame();
-    if (action === 'leave') { store.set('sahlab_host', ''); store.set('sahlab_game', ''); peer.destroy(); peer = game = null; }
+    if (action === 'leave') { store.set('sahlab_host', ''); store.set('sahlab_game', ''); host.close(); host = game = null; }
+    else if (!host.online()) toast('النت فصل عندك، والباقي مستنيينك ترجع…');
     return r;
   }
-  await connect();
-  const n = ++msgId;
-  return new Promise((ok, no) => {
-    waiting.set(n, ok);
-    conn.send({ n, action, body });
-    setTimeout(() => { if (waiting.delete(n)) { conn?.close(); conn = null; no(fail('الأدمن مش بيرد، بنحاول نرجع…')); } }, 6000);
-  });
+  client ||= SahlabNet.createClient(ROOM);
+  try { return await client.request({ action, body }); }
+  catch (e) { throw fail(TEXT[e.type] || 'مش عارفين نتصل، جرب تاني'); }
 }
 const send = async (action, body) => P2P ? p2pSend(action, body)
   : (await fetch('/api/' + action, { method: 'POST', body: JSON.stringify(body) })).json();
@@ -175,7 +140,12 @@ async function api(action, body = {}) {
   if (r.token) { token = r.token; store.set('sahlab_token', token); }
   if (r.error && action !== 'join') toast(r.error);
   if (n > applied) { // تجاهل أي رد قديم وصل متأخر
-    if (r.gone) { applied = n; token = ''; store.set('sahlab_token', ''); S = null; render(); }
+    if (r.gone) {
+      applied = n; token = ''; S = null;
+      ['token', 'name', 'host', 'game'].forEach(k => store.set('sahlab_' + k, ''));
+      if (action === 'leave') render();
+      else location.replace(location.pathname + (TEST ? '?p2p' : '?r=' + Date.now())); // يحمّل أحدث نسخة بدل الكاش
+    }
     else if (r.state) {
       applied = n;
       if (!S || S.round !== r.state.round) shown = false;
@@ -244,6 +214,7 @@ function render() {
       `<div class="card"><h2>مين صوّت لمين</h2><ul>${r.votes.map(v => `<li><span class="n">${esc(v.from)} <span class="tag">صوّت لـ</span> ${esc(v.to)}</span>${v.right ? '<span class="plus">صح</span>' : ''}</li>`).join('') || '<li>محدش صوّت</li>'}</ul>
       ${isHost() ? '<button class="link" data-act="resetScores">صفّر النقط</button>' : ''}</div>`;
   }
+  if (isHost()) h += `<div class="card"><h2>تحكم الأدمن</h2><p>يخرّج كل اللاعيبة ويمسح النقط والجولة، وكله يدخل من جديد.</p><button class="link" data-act="resetAll">خرّج الكل وابدأ من الصفر</button></div>`;
   app.innerHTML = top + h;
 }
 
@@ -276,6 +247,7 @@ app.addEventListener('click', async e => {
   }
   if (act === 'leave') return confirm(game ? 'لو خرجت اللعبة هتقفل عند الكل. تخرج؟' : 'تخرج من اللعبة؟ نقطك هتضيع.') && api('leave');
   if (act === 'endVote' && !confirm('تقفل التصويت دلوقتي؟')) return;
+  if (act === 'resetAll' && !confirm('تخرّج كل اللاعيبة وتمسح النقط؟')) return;
   if (act) api(act);
 });
 
@@ -285,7 +257,7 @@ document.addEventListener('visibilitychange', () => {
 });
 async function poll() {
   if (token) await api('state');
-  setTimeout(poll, 1200);
+  setTimeout(poll, P2P ? 1500 : 1200);
 }
 render();
 poll();
