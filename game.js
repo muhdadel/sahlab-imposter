@@ -4,6 +4,7 @@ const IMPOSTER_WORD = 'سحلب';
 const MIN_PLAYERS = 3;
 const POINTS_CORRECT_VOTE = 1; // لكل واحد صوّت صح
 const POINTS_ESCAPE = 2;       // للإمبوستر لو هرب
+const REPEAT_ODDS = 4;         // كل ما يزيد، يقل تكرار نفس الإمبوستر
 const ONLINE_MS = 20000;
 const ADMIN = 'mudii';           // اللي يدخل بالاسم ده يبقى الأدمن
 
@@ -46,7 +47,9 @@ function createGame(saved) {
     if (!deck.length) deck = shuffle(WORDS);
     word = deck.pop();
     inRound = active.map(p => p.id);
-    imposter = inRound[rand(inRound.length)];
+    // إمبوستر الجولة اللي فاتت ليه ورقة واحدة في السحب، وكل واحد تاني ليه REPEAT_ODDS
+    const draw = inRound.flatMap(id => Array(id === imposter ? 1 : REPEAT_ODDS).fill(id));
+    imposter = draw[rand(draw.length)];
     order = shuffle(inRound);
     votes = {}; result = null; notice = '';
     round++;
