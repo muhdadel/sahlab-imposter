@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>سحلب: مين الإمبوستر؟</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lalezar&display=swap">
+<style>
+:root{--bg:#4a2416;--cup:#fff6e6;--ink:#35180d;--soft:#80604f;--line:#ead7bd;--cin:#b4481e;--pis:#5c7a29;--pink:#f3b7a6}
+*{box-sizing:border-box;margin:0}
+body{min-height:100dvh;background:var(--bg);color:var(--ink);font:17px/1.6 "Segoe UI",Tahoma,system-ui,sans-serif;padding:20px 16px 32px}
+#app{max-width:440px;margin:auto}
+h1,h2,.word,button.main{font-family:Lalezar,"Segoe UI",Tahoma,sans-serif;font-weight:400;line-height:1.25}
+h1{font-size:60px;color:var(--cup);text-align:center}
+h2{font-size:30px;margin-bottom:6px}
+.sub{color:#eccdb4;text-align:center;margin-bottom:20px}
+.top{display:flex;justify-content:space-between;align-items:center;color:var(--cup);margin-bottom:14px}
+.top b{font:400 28px Lalezar,Tahoma,sans-serif}
+.card{background:var(--cup);border-radius:22px;padding:22px;margin-bottom:14px}
+p{color:var(--soft)}
+input{width:100%;font:inherit;font-size:20px;padding:13px 16px;border:2px solid var(--line);border-radius:14px;background:#fff;color:var(--ink);margin:12px 0}
+button{font:inherit;cursor:pointer;border:0;border-radius:14px;color:inherit;background:none;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid var(--pis);outline-offset:2px}
+button.main{width:100%;background:var(--cin);color:#fff;font-size:24px;padding:12px;margin-top:14px}
+button.main:disabled{background:#cbb39d;cursor:default}
+button.link{color:var(--soft);text-decoration:underline;padding:10px}
+.top button.link{color:#eccdb4}
+.word{display:block;width:100%;background:var(--ink);color:var(--cup);font-size:48px;min-height:190px;padding:20px;margin:14px 0 8px;overflow-wrap:anywhere}
+.word.hid{font-size:28px;background:var(--cin)}
+ul{list-style:none;padding:0}
+li{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+li:last-child{border:0}
+li .n{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}
+.off{opacity:.45}
+.tag{font-size:13px;color:var(--soft);font-weight:400}
+.pts{font-variant-numeric:tabular-nums;font-weight:700}
+.plus{color:var(--pis);font-weight:700}
+.x{color:var(--cin);width:40px;height:40px;font-size:20px}
+.pick{display:flex;width:100%;justify-content:space-between;border:2px solid var(--line);background:#fff;padding:14px 16px;margin-top:10px;font-weight:600;font-size:19px;text-align:start}
+.pick.on{border-color:var(--cin);background:var(--pink)}
+.end{text-align:center}
+.end .who{font:400 46px/1.25 Lalezar,Tahoma,sans-serif;color:var(--cin);overflow-wrap:anywhere}
+.end.good .who{color:var(--pis)}
+.err{color:var(--cin);font-weight:600;min-height:1.6em}
+.bar{position:fixed;inset:auto 16px 16px;max-width:408px;margin:auto;background:var(--ink);color:#fff;border:1px solid #fff5;border-radius:14px;padding:12px 16px;text-align:center}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="toast" class="bar" role="status" hidden></div>
+<script>
+const app = document.getElementById('app'), toastEl = document.getElementById('toast');
+const store = { get: k => { try { return localStorage[k] || '' } catch { return '' } }, set: (k, v) => { try { localStorage[k] = v } catch {} } };
+let token = store.get('sahlab_token'), S = null, last = '', shown = false, seq = 0, applied = 0, timer;
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+function toast(t, stay) {
+  toastEl.textContent = t; toastEl.hidden = !t;
+  clearTimeout(timer);
+  if (t && !stay) timer = setTimeout(() => (toastEl.hidden = true), 2800);
+}
+
+let lost = false;
+async function api(action, body = {}) {
+  const n = ++seq;
+  let r;
+  try {
+    r = await (await fetch('/api/' + action, { method: 'POST', body: JSON.stringify({ token, ...body }) })).json();
+  } catch {
+    lost = true; toast('النت فصل، بنحاول نرجع…', true); return {};
+  }
+  if (lost) { lost = false; toast(''); }
+  if (r.token) { token = r.token; store.set('sahlab_token', token); }
+  if (r.error && action !== 'join') toast(r.error);
+  if (n > applied) { // تجاهل أي رد قديم وصل متأخر
+    if (r.gone) { applied = n; token = ''; store.set('sahlab_token', ''); S = null; render(); }
+    else if (r.state) {
+      applied = n;
+      if (!S || S.round !== r.state.round) shown = false;
+      S = r.state; render();
+    }
+  }
+  return r;
+}
+
+const isHost = () => S.me === S.host;
+const nameOf = id => esc((S.players.find(p => p.id === id) || {}).name || '');
+
+function scores() {
+  const gained = S.result ? S.result.gained : {};
+  const canKick = isHost();
+  return `<div class="card"><h2>${S.phase === 'result' ? 'الترتيب' : 'اللاعيبة'} (${S.players.length})</h2><ul>${
+    [...S.players].sort((a, b) => b.score - a.score).map(p => `<li class="${p.online ? '' : 'off'}">
+      <span class="n">${esc(p.name)} <span class="tag">${[p.id === S.me && 'إنت', p.id === S.host && 'الأدمن', !p.online && 'مش متصل', p.voted && 'صوّت'].filter(Boolean).join('، ')}</span></span>
+      ${gained[p.id] ? `<span class="plus" dir="ltr">+${gained[p.id]}</span>` : ''}
+      <span class="pts">${p.score} نقطة</span>
+      ${canKick && p.id !== S.me ? `<button class="x" data-kick="${p.id}" aria-label="خرّج ${esc(p.name)}">✕</button>` : ''}</li>`).join('')
+  }</ul></div>`;
+}
+
+const hostBtn = (act, label, wait, off) => isHost()
+  ? `<button class="main" data-act="${act}" ${off ? 'disabled' : ''}>${label}</button>`
+  : `<p>${wait}</p>`;
+
+const wordCard = () => `<button class="word ${shown ? '' : 'hid'}" data-act="flip">${shown ? esc(S.word) : 'دوس عشان تشوف كلمتك'}</button>
+  <p>${shown ? 'دوس تاني عشان تخبيها.' : 'خلي بالك محدش يبص على شاشتك.'}</p>`;
+
+function render() {
+  const key = JSON.stringify(S) + shown;
+  if (key === last && app.innerHTML) return;
+  last = key;
+  if (!S) {
+    app.innerHTML = `<h1>سحلب</h1><p class="sub">مين فيكم الإمبوستر؟</p>
+      <form class="card" id="join"><label for="name"><h2>اسمك إيه؟</h2></label>
+      <input id="name" maxlength="16" autocomplete="off" value="${esc(store.get('sahlab_name'))}">
+      <p class="err" id="err" role="alert"></p><button class="main">ادخل اللعبة</button></form>`;
+    return;
+  }
+  const top = `<div class="top"><b>سحلب</b><span>${S.round ? 'الجولة ' + S.round : ''}</span><button class="link" data-act="leave">خروج</button></div>`;
+  const count = S.players.filter(p => p.online).length, few = count < S.min;
+  let h = '';
+  if (S.phase === 'lobby') {
+    h = `<div class="card">${S.notice ? `<p class="err">${esc(S.notice)}</p>` : ''}<h2>مستنيين الشلة</h2>
+      <p>كله هياخد نفس الكلمة، إلا واحد هيطلعله «سحلب». ده الإمبوستر، ومش عارف الكلمة. اسألوا بعض واكشفوه.</p>
+      ${hostBtn('start', few ? `ناقص ${S.min - count} عشان نبدأ` : 'ابدأ اللعبة', 'مستنيين الأدمن يبدأ.', few)}
+      <button class="link" data-act="share">ابعت اللينك لصحابك</button></div>` + scores();
+  } else if (S.phase === 'play') {
+    h = S.playing ? `<div class="card"><h2>كلمتك</h2>${wordCard()}</div>` : `<div class="card"><h2>الجولة شغالة</h2><p>هتدخل معاهم من الجولة الجاية.</p></div>`;
+    h += `<div class="card"><h2>مين يسأل مين</h2><ul>${S.order.map((id, i) => `<li><span class="n">${nameOf(id)} <span class="tag">يسأل</span> ${nameOf(S.order[(i + 1) % S.order.length])}</span></li>`).join('')}</ul>
+      ${hostBtn('openVote', 'خلصنا أسئلة، نصوّت', 'لما تخلصوا، الأدمن هيفتح التصويت.')}</div>`;
+  } else if (S.phase === 'vote') {
+    const inR = S.players.filter(p => p.playing), done = inR.filter(p => p.voted).length;
+    h = `<div class="card"><h2>مين الإمبوستر؟</h2><p>${S.playing ? 'اختار واحد. تقدر تغيّر رأيك لحد ما الكل يصوّت.' : 'بيصوّتوا دلوقتي.'}</p>
+      ${S.playing ? inR.filter(p => p.id !== S.me).map(p => `<button class="pick ${S.myVote === p.id ? 'on' : ''}" aria-pressed="${S.myVote === p.id}" data-vote="${p.id}"><span>${esc(p.name)}</span><span>${S.myVote === p.id ? 'صوتك' : ''}</span></button>`).join('') : ''}
+      <p style="margin-top:14px">صوّت ${done} من ${inR.length}</p>
+      ${isHost() ? '<button class="link" data-act="endVote">اقفل التصويت من غير الباقي</button>' : ''}</div>` + scores();
+  } else {
+    const r = S.result;
+    h = `<div class="card end ${r.caught ? 'good' : ''}"><p>الإمبوستر كان</p><div class="who">${esc(r.imposterName)}</div>
+      <h2>${r.caught ? 'اتقفش!' : 'هرب منكم!'}</h2><p>الكلمة كانت: <b>${esc(r.word)}</b></p>
+      ${hostBtn('start', few ? `ناقص ${S.min - count} عشان نبدأ` : 'جولة جديدة', 'مستنيين الأدمن يبدأ جولة جديدة.', few)}</div>` + scores() +
+      `<div class="card"><h2>مين صوّت لمين</h2><ul>${r.votes.map(v => `<li><span class="n">${esc(v.from)} <span class="tag">صوّت لـ</span> ${esc(v.to)}</span>${v.right ? '<span class="plus">صح</span>' : ''}</li>`).join('') || '<li>محدش صوّت</li>'}</ul>
+      ${isHost() ? '<button class="link" data-act="resetScores">صفّر النقط</button>' : ''}</div>`;
+  }
+  app.innerHTML = top + h;
+}
+
+app.addEventListener('submit', async e => {
+  e.preventDefault();
+  const name = document.getElementById('name').value;
+  store.set('sahlab_name', name.trim());
+  const r = await api('join', { name });
+  const err = document.getElementById('err');
+  if (r.error && err) err.textContent = r.error;
+});
+
+app.addEventListener('click', async e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const { act, vote, kick } = b.dataset;
+  if (vote) return api('vote', { target: vote });
+  if (kick) return confirm('تخرّجه من اللعبة؟') && api('kick', { target: kick });
+  if (act === 'flip') { shown = !shown; return render(); }
+  if (act === 'share') {
+    if (['localhost', '127.0.0.1'].includes(location.hostname)) return toast('اللينك ده شغال على الجهاز ده بس. ابعت لينك الواي فاي أو الأونلاين.');
+    try {
+      if (navigator.share) await navigator.share({ title: 'سحلب', url: location.origin });
+      else { await navigator.clipboard.writeText(location.origin); toast('اللينك اتنسخ'); }
+    } catch (x) { if (x.name !== 'AbortError') toast(location.origin); }
+    return;
+  }
+  if (act === 'leave') return confirm('تخرج من اللعبة؟ نقطك هتضيع.') && api('leave');
+  if (act === 'endVote' && !confirm('تقفل التصويت دلوقتي؟')) return;
+  if (act) api(act);
+});
+
+// الكلمة تستخبى لوحدها لو سبت الصفحة
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { shown = false; if (S) render(); } else if (token) api('state');
+});
+async function poll() {
+  if (token) await api('state');
+  setTimeout(poll, 1200);
+}
+render();
+poll();
+</script>
+</body>
+</html>
