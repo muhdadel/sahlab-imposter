@@ -49,9 +49,11 @@ li .n{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}
 <body>
 <main id="app"></main>
 <div id="toast" class="bar" role="status" hidden></div>
+<script src="game.js"></script>
 <script>
 const app = document.getElementById('app'), toastEl = document.getElementById('toast');
 const store = { get: k => { try { return localStorage[k] || '' } catch { return '' } }, set: (k, v) => { try { localStorage[k] = v } catch {} } };
+const LINK = location.origin + location.pathname;
 let token = store.get('sahlab_token'), S = null, last = '', shown = false, seq = 0, applied = 0, timer;
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
@@ -61,14 +63,113 @@ function toast(t, stay) {
   if (t && !stay) timer = setTimeout(() => (toastEl.hidden = true), 2800);
 }
 
+// على GitHub Pages مفيش سيرفر: متصفح الأدمن بيدير اللعبة والباقي بيتصلوا بيه مباشرة (WebRTC)
+const P2P = location.hostname.endsWith('.github.io') || location.search === '?p2p';
+const ROOM = 'sahlab-7f3kq2-room';
+const NO_HOST = `${Sahlab.ADMIN} لسه مدخلش. استنوه يدخل وجربوا تاني.`;
+let game = null, peer = null, conn = null, connecting = null, msgId = 0;
+const waiting = new Map();
+const isAdminName = n => String(n || '').trim().toLowerCase() === Sahlab.ADMIN;
+const fail = (text, type) => Object.assign(new Error(text), { text, type });
+
+let lib;
+const loadPeer = () => lib ||= new Promise((ok, no) => {
+  const s = document.createElement('script');
+  s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+  s.integrity = 'sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR';
+  s.crossOrigin = 'anonymous';
+  s.onload = ok;
+  s.onerror = () => { lib = null; no(fail('مش عارفين نحمّل ملف الاتصال، جرب تاني')); };
+  document.head.append(s);
+});
+
+function openPeer(id) {
+  return new Promise((ok, no) => {
+    const p = id ? new Peer(id) : new Peer();
+    const t = setTimeout(() => { p.destroy(); no(fail('الاتصال اتأخر، جرب تاني')); }, 12000);
+    p.on('open', () => { clearTimeout(t); ok(p); });
+    p.on('error', e => { clearTimeout(t); if (!p.open) p.destroy(); no(fail('مش عارفين نتصل، جرب تاني', e.type)); });
+    p.on('disconnected', () => setTimeout(() => { if (!p.destroyed && p.disconnected) p.reconnect(); }, 1500));
+  });
+}
+
+const saveGame = () => store.set('sahlab_game', JSON.stringify(game.dump()));
+
+async function becomeHost(resume) {
+  await loadPeer();
+  // بعد الريفرش الاسم القديم بيفضل محجوز شوية، فبنجرب كذا مرة
+  for (let i = 0; ; i++) {
+    try { peer = await openPeer(ROOM); break; } catch (e) {
+      if (e.type !== 'unavailable-id') throw e;
+      if (i >= (resume ? 15 : 2)) throw fail('الأدمن موجود في اللعبة من جهاز تاني');
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+  let saved = null;
+  try { saved = resume && JSON.parse(store.get('sahlab_game')); } catch {}
+  game = Sahlab.createGame(saved);
+  peer.on('connection', c => c.on('data', m => {
+    if (!m || typeof m !== 'object') return;
+    let r;
+    try {
+      const b = Object(m.body);
+      r = m.action === 'join' && isAdminName(b.name) ? { error: 'الاسم ده بتاع الأدمن' } : game.handle(String(m.action), b);
+    } catch { r = { error: 'طلب غلط' }; }
+    if (m.action !== 'state') saveGame();
+    c.send({ n: m.n, r: JSON.stringify(r) });
+  }));
+  navigator.wakeLock?.request('screen').catch(() => {});
+}
+
+function connect() {
+  if (conn?.open) return Promise.resolve();
+  return connecting ||= (async () => {
+    await loadPeer();
+    if (!peer || peer.destroyed) peer = await openPeer();
+    await new Promise((ok, no) => {
+      const c = peer.connect(ROOM, { reliable: true });
+      const done = (f, v) => { clearTimeout(t); peer.off('error', onErr); f(v); };
+      const onErr = e => done(no, fail(e.type === 'peer-unavailable' ? NO_HOST : 'مش عارفين نتصل بالأدمن، جرب تاني'));
+      const t = setTimeout(() => { c.close(); done(no, fail('مش عارفين نوصل لجهاز الأدمن، جرب تاني')); }, 12000);
+      peer.on('error', onErr);
+      c.on('open', () => { conn = c; done(ok); });
+      c.on('data', m => { const w = waiting.get(m?.n); if (w) { waiting.delete(m.n); w(JSON.parse(m.r)); } });
+      c.on('close', () => { if (conn === c) conn = null; });
+    });
+  })().finally(() => (connecting = null));
+}
+
+async function p2pSend(action, body) {
+  if (!game) {
+    if (action === 'join' && isAdminName(body.name)) { await becomeHost(false); store.set('sahlab_host', '1'); }
+    else if (store.get('sahlab_host') && token) await (connecting ||= becomeHost(true).finally(() => (connecting = null)));
+  }
+  if (game) {
+    const r = JSON.parse(JSON.stringify(game.handle(action, body)));
+    if (action !== 'state') saveGame();
+    if (action === 'leave') { store.set('sahlab_host', ''); store.set('sahlab_game', ''); peer.destroy(); peer = game = null; }
+    return r;
+  }
+  await connect();
+  const n = ++msgId;
+  return new Promise((ok, no) => {
+    waiting.set(n, ok);
+    conn.send({ n, action, body });
+    setTimeout(() => { if (waiting.delete(n)) { conn?.close(); conn = null; no(fail('الأدمن مش بيرد، بنحاول نرجع…')); } }, 6000);
+  });
+}
+const send = async (action, body) => P2P ? p2pSend(action, body)
+  : (await fetch('/api/' + action, { method: 'POST', body: JSON.stringify(body) })).json();
+
 let lost = false;
 async function api(action, body = {}) {
   const n = ++seq;
   let r;
   try {
-    r = await (await fetch('/api/' + action, { method: 'POST', body: JSON.stringify({ token, ...body }) })).json();
-  } catch {
-    lost = true; toast('النت فصل، بنحاول نرجع…', true); return {};
+    r = await send(action, { token, ...body });
+  } catch (e) {
+    if (action === 'join') return { error: e.text || 'مش عارفين نتصل، جرب تاني' };
+    lost = true; toast(e.text || 'النت فصل، بنحاول نرجع…', true); return {};
   }
   if (lost) { lost = false; toast(''); }
   if (r.token) { token = r.token; store.set('sahlab_token', token); }
@@ -93,9 +194,9 @@ function scores() {
   return `<div class="card"><h2>${S.phase === 'result' ? 'الترتيب' : 'اللاعيبة'} (${S.players.length})</h2><ul>${
     [...S.players].sort((a, b) => b.score - a.score).map(p => `<li class="${p.online ? '' : 'off'}">
       <span class="n">${esc(p.name)} <span class="tag">${[p.id === S.me && 'إنت', p.id === S.host && 'الأدمن', !p.online && 'مش متصل', p.voted && 'صوّت'].filter(Boolean).join('، ')}</span></span>
-      ${gained[p.id] ? `<span class="plus" dir="ltr">+${gained[p.id]}</span>` : ''}
-      <span class="pts">${p.score} نقطة</span>
-      ${canKick && p.id !== S.me ? `<button class="x" data-kick="${p.id}" aria-label="خرّج ${esc(p.name)}">✕</button>` : ''}</li>`).join('')
+      ${gained[p.id] ? `<span class="plus" dir="ltr">+${+gained[p.id]}</span>` : ''}
+      <span class="pts">${+p.score} نقطة</span>
+      ${canKick && p.id !== S.me ? `<button class="x" data-kick="${esc(p.id)}" aria-label="خرّج ${esc(p.name)}">✕</button>` : ''}</li>`).join('')
   }</ul></div>`;
 }
 
@@ -117,7 +218,7 @@ function render() {
       <p class="err" id="err" role="alert"></p><button class="main">ادخل اللعبة</button></form>`;
     return;
   }
-  const top = `<div class="top"><b>سحلب</b><span>${S.round ? 'الجولة ' + S.round : ''}</span><button class="link" data-act="leave">خروج</button></div>`;
+  const top = `<div class="top"><b>سحلب</b><span>${S.round ? 'الجولة ' + +S.round : ''}</span><button class="link" data-act="leave">خروج</button></div>`;
   const count = S.players.filter(p => p.online).length, few = count < S.min;
   let h = '';
   if (S.phase === 'lobby') {
@@ -132,7 +233,7 @@ function render() {
   } else if (S.phase === 'vote') {
     const inR = S.players.filter(p => p.playing), done = inR.filter(p => p.voted).length;
     h = `<div class="card"><h2>مين الإمبوستر؟</h2><p>${S.playing ? 'اختار واحد. تقدر تغيّر رأيك لحد ما الكل يصوّت.' : 'بيصوّتوا دلوقتي.'}</p>
-      ${S.playing ? inR.filter(p => p.id !== S.me).map(p => `<button class="pick ${S.myVote === p.id ? 'on' : ''}" aria-pressed="${S.myVote === p.id}" data-vote="${p.id}"><span>${esc(p.name)}</span><span>${S.myVote === p.id ? 'صوتك' : ''}</span></button>`).join('') : ''}
+      ${S.playing ? inR.filter(p => p.id !== S.me).map(p => `<button class="pick ${S.myVote === p.id ? 'on' : ''}" aria-pressed="${S.myVote === p.id}" data-vote="${esc(p.id)}"><span>${esc(p.name)}</span><span>${S.myVote === p.id ? 'صوتك' : ''}</span></button>`).join('') : ''}
       <p style="margin-top:14px">صوّت ${done} من ${inR.length}</p>
       ${isHost() ? '<button class="link" data-act="endVote">اقفل التصويت من غير الباقي</button>' : ''}</div>` + scores();
   } else {
@@ -150,7 +251,10 @@ app.addEventListener('submit', async e => {
   e.preventDefault();
   const name = document.getElementById('name').value;
   store.set('sahlab_name', name.trim());
+  const btn = e.target.querySelector('button');
+  btn.disabled = true; btn.textContent = 'بندخّلك…';
   const r = await api('join', { name });
+  btn.disabled = false; btn.textContent = 'ادخل اللعبة';
   const err = document.getElementById('err');
   if (r.error && err) err.textContent = r.error;
 });
@@ -165,12 +269,12 @@ app.addEventListener('click', async e => {
   if (act === 'share') {
     if (['localhost', '127.0.0.1'].includes(location.hostname)) return toast('اللينك ده شغال على الجهاز ده بس. ابعت لينك الواي فاي أو الأونلاين.');
     try {
-      if (navigator.share) await navigator.share({ title: 'سحلب', url: location.origin });
-      else { await navigator.clipboard.writeText(location.origin); toast('اللينك اتنسخ'); }
-    } catch (x) { if (x.name !== 'AbortError') toast(location.origin); }
+      if (navigator.share) await navigator.share({ title: 'سحلب', url: LINK });
+      else { await navigator.clipboard.writeText(LINK); toast('اللينك اتنسخ'); }
+    } catch (x) { if (x.name !== 'AbortError') toast(LINK); }
     return;
   }
-  if (act === 'leave') return confirm('تخرج من اللعبة؟ نقطك هتضيع.') && api('leave');
+  if (act === 'leave') return confirm(game ? 'لو خرجت اللعبة هتقفل عند الكل. تخرج؟' : 'تخرج من اللعبة؟ نقطك هتضيع.') && api('leave');
   if (act === 'endVote' && !confirm('تقفل التصويت دلوقتي؟')) return;
   if (act) api(act);
 });
